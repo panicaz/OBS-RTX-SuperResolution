@@ -28,18 +28,13 @@
       }
     }
 },
-"platformConfig": {
-  "macos": {
-      "bundleId": "com.bemjo.obs-rtx-superresolution"
-  }
-},
   "name": "rtx-superresolution",
   "displayName": "OBS RTX SuperResolution",
   "version": "1.3.0",
   "author": "Ben Jolley",
-  "website": "https://github.com/Bemjo/OBS_RTX_SuperResolution",
+  "website": "https://github.com/Bemjo/OBS-RTX-SuperResolution",
   "email": "",
   "uuids": {
-      "windowsApp": "00000000-0000-0000-0000-000000000000"
+      "windowsApp": "995575ff-1999-450a-bdad-50cdb90909d6"
   }
 }

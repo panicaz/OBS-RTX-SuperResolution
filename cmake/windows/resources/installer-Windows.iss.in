@@ -20,6 +20,8 @@ OutputBaseFilename={#MyAppName}-{#MyAppVersion}-Windows-Installer
 Compression=lzma
 SolidCompression=yes
 DirExistsWarning=no
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -28,6 +30,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\release\Package\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE"; Flags: dontcopy
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
+
+[InstallDelete]
+; Remove copies installed by older releases in the legacy OBS locations.
+; OBS 34 will no longer load plugins from Program Files.
+Type: files; Name: "{commonpf}\obs-studio\obs-plugins\64bit\rtx-superresolution.dll"
+Type: files; Name: "{commonpf}\obs-studio\obs-plugins\64bit\rtx-superresolution.pdb"
+Type: filesandordirs; Name: "{commonpf}\obs-studio\data\obs-plugins\rtx-superresolution"
+
 
 [Icons]
 Name: "{group}\{cm:ProgramOnTheWeb,{#MyAppName}}"; Filename: "{#MyAppURL}"
@@ -48,17 +58,11 @@ begin
   );
 end;
 
-// credit where it's due :
-// following function come from https://github.com/Xaymar/obs-studio_amf-encoder-plugin/blob/master/%23Resources/Installer.in.iss#L45
 function GetDirName(Value: string): string;
-var
-  InstallPath: string;
 begin
-  // initialize default path, which will be returned when the following registry
-  // key queries fail due to missing keys or for some different reason
-  Result := '{autopf}\obs-studio';
-  // query the first registry value; if this succeeds, return the obtained value
-  if RegQueryStringValue(HKLM32, 'SOFTWARE\OBS Studio', '', InstallPath) then
-    Result := InstallPath
+  // OBS 33+ loads third-party plugins from ProgramData, independently of
+  // where OBS itself is installed. Users with a portable OBS can change
+  // this path in the installer to the OBS installation folder.
+  Result := ExpandConstant('{commonappdata}\obs-studio');
 end;
 

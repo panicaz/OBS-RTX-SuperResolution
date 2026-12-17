@@ -4,6 +4,85 @@ An Open Broadcaster Software (OBS) plugin to enable nVidia RTX Video Super Resol
 
 https://blogs.nvidia.com/blog/2023/02/28/rtx-video-super-resolution/
 
+## Installation
+
+**Requirements:** Windows 10/11 64-bit, an NVIDIA RTX GPU (RTX 20 series or newer), OBS Studio, and the
+[NVIDIA Video Effects SDK](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/)
+for your GPU architecture (Ada, Ampere, Turing or Blackwell).
+
+1. Install OBS Studio.
+2. Install the NVIDIA Video Effects SDK for your GPU. If Super Resolution fails with
+   `NVCV_ERR_FILE`, the wrong architecture package is installed.
+3. Close OBS if it is running.
+4. Download `rtx-superresolution-1.3.0-windows-x64.zip` and extract it into `C:\ProgramData\obs-studio`.
+   The result must be:
+   ```
+   C:\ProgramData\obs-studio\plugins\rtx-superresolution\rtx-superresolution.dll
+   C:\ProgramData\obs-studio\plugins\rtx-superresolution\bin\64bit\rtx-superresolution.dll
+   C:\ProgramData\obs-studio\plugins\rtx-superresolution\data\...
+   ```
+   OBS 33+ uses the DLL in the plugin root; OBS 32 uses the copy in `bin\64bit`. Keep both.
+5. Start OBS and check `Tools → Plugin Manager`: `rtx-superresolution` must be listed without
+   `Legacy` or `Error`.
+6. Add the filter to a source: right-click the source → `Filters` → `+` → `NVIDIA Super Resolution`.
+
+**Portable OBS 33+:** extract into `<OBS folder>` so the files land in
+`<OBS folder>\plugins\rtx-superresolution`.
+
+**Portable OBS 32:** copy `rtx-superresolution.dll` into `<OBS folder>\obs-plugins\64bit`
+and the `data` folder into `<OBS folder>\data\obs-plugins\rtx-superresolution`.
+
+If an older copy exists in `C:\Program Files\obs-studio`, delete
+`obs-plugins\64bit\rtx-superresolution.dll` and `data\obs-plugins\rtx-superresolution`.
+
+## Fixes and changes compared to main
+
+This branch focuses on the plugin actually loading and working in current OBS releases.
+
+### Bug fixes
+- A fatal filter state is cleared when the filter settings change, so switching
+  to a supported scale recovers without re-adding the filter.
+- Missing-model errors (`NVCV_ERR_FILE`) show a dedicated message with the
+  model path instead of the generic fatal error.
+- `SetDllDirectory` is restored after loading the NVIDIA SDK instead of
+  changing the DLL search path for the whole OBS process.
+- Fixed uninitialized `cx_out`/`cy_out`, uninitialized `TCHAR` buffers, and
+  pointer logging with `%X`.
+- Fixed dangling `NvCVImage`/`gs_texture_t` pointers and a non-nulled
+  `NvVFX_Handle` after destroy.
+- Removed asynchronous filter destruction from internal error paths
+  (use-after-free risk).
+- Do not mark the initial render as done when the UNORM texrender failed to
+  begin.
+- `obs_log()` now checks allocation failure and uses the exact buffer size.
+
+### Installation and packaging
+- Install to the OBS 33+ third-party plugin layout
+  (`C:\ProgramData\obs-studio\plugins\<plugin>\`) instead of the legacy
+  `C:\Program Files\obs-studio\obs-plugins\64bit`.
+- Ship the module in both the new root layout and `bin\64bit`, so OBS 30.2-32
+  keep working.
+- The installer now defaults to `C:\ProgramData\obs-studio`, runs in 64-bit
+  mode, and removes copies left in the legacy locations.
+- Fixed the project URL in `buildspec.json` and replaced the all-zero installer
+  UUID with a real GUID.
+- Removed the macOS `bundleId` and Swift formatting leftovers from this
+  Windows-only project.
+
+### Filter features
+- Added `1.333x` to the Super Resolution and Upscaling scale lists.
+- Added `Custom output resolution` with output width and height fields. Super
+  Resolution still validates the requested size against NVIDIA's fixed model
+  scales; Upscaling accepts any size that is not smaller than the input and
+  keeps the aspect ratio.
+
+### Build and test
+- Qt6 is only downloaded when `ENABLE_QT=ON`.
+- Added the `windows-vs18-x64` preset for Visual Studio 2026.
+- Added `tests/test_scale_utils.c` and a `scale-utils-test` CTest target.
+- Added a GitHub Actions Windows build workflow.
+- Removed unused SDK proxy entry points and dead filter fields.
+
 ## Features:
   nVidia Artifact Reduction Filter pre-pass: https://docs.nvidia.com/deeplearning/maxine/vfx-sdk-programming-guide/index.html#artifact-red-filter  
   nVidia Super Resolution Filter: https://docs.nvidia.com/deeplearning/maxine/vfx-sdk-programming-guide/index.html#super-res-filter  
@@ -19,10 +98,6 @@ See the [Examples Gallery](https://github.com/Bemjo/OBS-RTX-SuperResolution-Gall
 * The nVidia Video Effects SDK for your GPU, this can be obtained here https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/  
 
 ![nVidia Video Effects SDK](docs/nvidia.png)
-
-## Manual Installation:
-* Unzip the files where your obs-studio installation directory is located.  
-  eg/ If your OBS Studio is installed to the default directory C:/Program Files/obs-studio, unzip the contents to C:/Program Files/  
 
 ## Usage
 
@@ -68,7 +143,7 @@ See the [OBS Plugin Template](https://github.com/obsproject/obs-plugintemplate) 
 
 To create a build configuration, `cmake` needs to be installed on the system. The plugin template supports CMake presets using the `CMakePresets.json` file and ships with default presets:
 
-While linux build configurations are supplied, currently only windows builds are supported. Linux support will come at a later date TBD.
+Only Windows builds are supported.
 
 * `windows-x64`
     * Windows 64-bit architecture
@@ -78,14 +153,9 @@ While linux build configurations are supplied, currently only windows builds are
 * `windows-ci-x64`
     * Inherits from `windows-x64`
     * Enables compile warnings as error
-* `linux-x86_64`
-    * Linux x86_64 architecture
-    * Defaults to Qt version `6`
-    * Defaults to Ninja as build tool
-    * Defaults to `RelWithDebInfo` build configuration
-* `linux-ci-x86_64`
-    * Inherits from `linux-x86_64`
-    * Enables compile warnings as error
+* `windows-vs18-x64`
+    * Inherits from `windows-x64`
+    * Uses the Visual Studio 2026 generator
 
 Presets can be either specified on the command line (`cmake --preset <PRESET>`) or via the associated select field in the CMake Windows GUI. Only presets appropriate for the current build host are available for selection.
 
@@ -94,3 +164,21 @@ Additional build system options are available to developers:
 * `ENABLE_CCACHE`: Enables support for compilation speed-ups via ccache (enabled by default on macOS and Linux)
 * `ENABLE_FRONTEND_API`: Adds OBS Frontend API support for interactions with OBS Studio frontend functionality (disabled by default)
 * `ENABLE_QT`: Adds Qt6 support for custom user interface elements (disabled by default)
+
+### Packaging
+The install step writes the OBS 33+ plugin layout (`plugins/<plugin>/<plugin>.dll` and
+`plugins/<plugin>/data`). Use a prefix matching the target OBS folder:
+
+```
+cmake --install build_x64 --config RelWithDebInfo --prefix "C:/ProgramData/obs-studio"
+```
+
+For a portable OBS, use the OBS installation folder as the prefix instead.
+
+To build the Inno Setup installer, install into the folder its script expects:
+
+```
+cmake --install build_x64 --config RelWithDebInfo --prefix release/Package
+```
+
+

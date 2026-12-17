@@ -85,6 +85,8 @@ function(_setup_obs_studio)
     OUTPUT_QUIET)
   message(STATUS "Configure ${label} (${arch}) - done")
 
+  # obs-frontend-api is part of the OBS development install even when this
+  # plugin does not link against it, so it must always be built here.
   message(STATUS "Build ${label} (${arch})")
   execute_process(
     COMMAND "${CMAKE_COMMAND}" --build build_${arch} --target obs-frontend-api --config Debug --parallel

@@ -23,8 +23,6 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ###############################################################################*/
-#include <string>
-
 #include "include/nvVideoEffects.h"
 
 #ifdef _WIN32
@@ -55,17 +53,15 @@ inline void* nvGetProcAddress(HINSTANCE handle, const char* proc) {
 #endif // _WIN32
 }
 
-inline int nvFreeLibrary(HINSTANCE handle) {
-#ifdef _WIN32
-  return FreeLibrary(handle);
-#else // !_WIN32
-  return dlclose(handle);
-#endif // _WIN32
-}
-
 HINSTANCE getNvVfxLib() {
+  static HINSTANCE NvVfxLib = NULL;
+  static bool initialized = false;
 
-  TCHAR path[MAX_PATH], fullPath[MAX_PATH];
+  if (initialized) {
+    return NvVfxLib;
+  }
+
+  TCHAR path[MAX_PATH] = {0}, fullPath[MAX_PATH] = {0};
 
   // There can be multiple apps on the system,
   // some might include the SDK in the app package and
@@ -77,18 +73,20 @@ HINSTANCE getNvVfxLib() {
     GetEnvironmentVariable(TEXT("ProgramFiles"), path, MAX_PATH);
     size_t max_len = sizeof(fullPath) / sizeof(TCHAR);
     _stprintf_s(fullPath, max_len, TEXT("%s\\NVIDIA Corporation\\NVIDIA Video Effects\\"), path);
+
+    // SetDllDirectory changes the DLL search path for the whole process.
+    // Save and restore it so other plugins keep their own search path.
+    TCHAR old_dir[MAX_PATH] = {0};
+    const DWORD old_dir_len = GetDllDirectory(MAX_PATH, old_dir);
     SetDllDirectory(fullPath);
+    NvVfxLib = nvLoadLibrary("NVVideoEffects");
+    SetDllDirectory(old_dir_len ? old_dir : NULL);
+  } else {
+    NvVfxLib = nvLoadLibrary("NVVideoEffects");
   }
-  
-  static const HINSTANCE NvVfxLib = nvLoadLibrary("NVVideoEffects");
+
+  initialized = true;
   return NvVfxLib;
-}
-
-NvCV_Status NvVFX_API NvVFX_GetVersion(unsigned int* version) {
-  static const auto funcPtr = (decltype(NvVFX_GetVersion)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetVersion");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(version);
 }
 
 NvCV_Status NvVFX_API NvVFX_CreateEffect(NvVFX_EffectSelector code, NvVFX_Handle* obj) {
@@ -111,29 +109,8 @@ NvCV_Status NvVFX_API NvVFX_SetU32(NvVFX_Handle obj, NvVFX_ParameterSelector par
   return funcPtr(obj, paramName, val);
 }
 
-NvCV_Status NvVFX_API NvVFX_SetS32(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, int val) {
-  static const auto funcPtr = (decltype(NvVFX_SetS32)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_SetS32");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
 NvCV_Status NvVFX_API NvVFX_SetF32(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, float val) {
   static const auto funcPtr = (decltype(NvVFX_SetF32)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_SetF32");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
-NvCV_Status NvVFX_API NvVFX_SetF64(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, double val) {
-  static const auto funcPtr = (decltype(NvVFX_SetF64)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_SetF64");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
-NvCV_Status NvVFX_API NvVFX_SetU64(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, unsigned long long val) {
-  static const auto funcPtr = (decltype(NvVFX_SetU64)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_SetU64");
 
   if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
   return funcPtr(obj, paramName, val);
@@ -144,20 +121,6 @@ NvCV_Status NvVFX_API NvVFX_SetImage(NvVFX_Handle obj, NvVFX_ParameterSelector p
 
   if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
   return funcPtr(obj, paramName, im);
-}
-
-NvCV_Status NvVFX_API NvVFX_SetObject(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, void* ptr) {
-  static const auto funcPtr = (decltype(NvVFX_SetObject)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_SetObject");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, ptr);
-}
-
-NvCV_Status NvVFX_API NvVFX_SetStateObjectHandleArray(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, NvVFX_StateObjectHandle* handle) {
-  static const auto funcPtr = (decltype(NvVFX_SetStateObjectHandleArray)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_SetStateObjectHandleArray");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, handle);
 }
 
 NvCV_Status NvVFX_API NvVFX_SetString(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, const char* str) {
@@ -174,67 +137,11 @@ NvCV_Status NvVFX_API NvVFX_SetCudaStream(NvVFX_Handle obj, NvVFX_ParameterSelec
   return funcPtr(obj, paramName, stream);
 }
 
-NvCV_Status NvVFX_API NvVFX_GetU32(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, unsigned int* val) {
-  static const auto funcPtr = (decltype(NvVFX_GetU32)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetU32");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
-NvCV_Status NvVFX_API NvVFX_GetS32(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, int* val) {
-  static const auto funcPtr = (decltype(NvVFX_GetS32)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetS32");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
-NvCV_Status NvVFX_API NvVFX_GetF32(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, float* val) {
-  static const auto funcPtr = (decltype(NvVFX_GetF32)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetF32");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
-NvCV_Status NvVFX_API NvVFX_GetF64(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, double* val) {
-  static const auto funcPtr = (decltype(NvVFX_GetF64)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetF64");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
-NvCV_Status NvVFX_API NvVFX_GetU64(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, unsigned long long* val) {
-  static const auto funcPtr = (decltype(NvVFX_GetU64)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetU64");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, val);
-}
-
-NvCV_Status NvVFX_API NvVFX_GetImage(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, NvCVImage* im) {
-  static const auto funcPtr = (decltype(NvVFX_GetImage)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetImage");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, im);
-}
-
-NvCV_Status NvVFX_API NvVFX_GetObject(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, void** ptr) {
-  static const auto funcPtr = (decltype(NvVFX_GetObject)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetObject");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, ptr);
-}
-
 NvCV_Status NvVFX_API NvVFX_GetString(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, const char** str) {
   static const auto funcPtr = (decltype(NvVFX_GetString)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetString");
 
   if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
   return funcPtr(obj, paramName, str);
-}
-
-NvCV_Status NvVFX_API NvVFX_GetCudaStream(NvVFX_Handle obj, NvVFX_ParameterSelector paramName, CUstream* stream) {
-  static const auto funcPtr = (decltype(NvVFX_GetCudaStream)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_GetCudaStream");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, paramName, stream);
 }
 
 NvCV_Status NvVFX_API NvVFX_Run(NvVFX_Handle obj, int async) {
@@ -265,27 +172,6 @@ NvCV_Status NvVFX_API NvVFX_CudaStreamDestroy(CUstream stream) {
 
   if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
   return funcPtr(stream);
-}
-
-NvCV_Status NvVFX_API NvVFX_AllocateState(NvVFX_Handle obj, NvVFX_StateObjectHandle* handle) {
-  static const auto funcPtr = (decltype(NvVFX_AllocateState)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_AllocateState");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, handle);
-}
-
-NvCV_Status NvVFX_API NvVFX_DeallocateState(NvVFX_Handle obj, NvVFX_StateObjectHandle handle) {
-  static const auto funcPtr = (decltype(NvVFX_DeallocateState)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_DeallocateState");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, handle);
-}
-
-NvCV_Status NvVFX_API NvVFX_ResetState(NvVFX_Handle obj, NvVFX_StateObjectHandle handle) {
-  static const auto funcPtr = (decltype(NvVFX_ResetState)*)nvGetProcAddress(getNvVfxLib(), "NvVFX_ResetState");
-
-  if (nullptr == funcPtr) return NVCV_ERR_LIBRARY;
-  return funcPtr(obj, handle);
 }
 
 #endif // enabling for this file

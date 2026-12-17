@@ -35,6 +35,14 @@ if(ENABLE_QT)
 endif()
 
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/nvidia-superresolution-filter.c src/NVVideoEffectsProxy.cpp src/nvCVImageProxy.cpp)
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/include/nvCVImage.h src/include/nvCVImageProxy.h src/include/nvCVStatus.h src/include/nvTransferD3D.h src/include/nvTransferD3D11.h src/include/nvvfx.h src/include/nvVideoEffects.h)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/scale-utils.h src/include/nvCVImage.h src/include/nvCVImageProxy.h src/include/nvCVStatus.h src/include/nvTransferD3D.h src/include/nvTransferD3D11.h src/include/nvvfx.h src/include/nvVideoEffects.h)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
+
+include(CTest)
+
+if(BUILD_TESTING)
+  add_executable(scale-utils-test tests/test_scale_utils.c)
+  target_include_directories(scale-utils-test PRIVATE src)
+  add_test(NAME scale-utils-test COMMAND scale-utils-test)
+endif()

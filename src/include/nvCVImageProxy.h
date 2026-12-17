@@ -14,6 +14,5 @@
 
 
 extern HINSTANCE getNvCVImageLib();
-extern int nvFreeLibrary(HINSTANCE handle);
 
 #endif

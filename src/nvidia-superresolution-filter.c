@@ -19,6 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <plugin-support.h>
 #include <util/threading.h>
+#include "scale-utils.h"
 #include <dxgi.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -59,15 +60,14 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #define S_SR_SCALE "srscale"
 #define S_UP_SCALE "upscale"
-#define S_SCALE_NONE 0
-#define S_SCALE_133x 1
-#define S_SCALE_15x 2
-#define S_SCALE_2x 3
-#define S_SCALE_3x 4
-#define S_SCALE_4x 5
-#define S_SCALE_N 6
 #define S_SCALE_AR 0
+#define S_SCALE_CUSTOM 100
 #define S_SCALE_DEFAULT S_SCALE_15x
+
+#define S_OUT_WIDTH "out_width"
+#define S_OUT_HEIGHT "out_height"
+#define S_OUT_WIDTH_DEFAULT 2560
+#define S_OUT_HEIGHT_DEFAULT 1440
 
 #define S_STRENGTH "strength"
 #define S_STRENGTH_DEFAULT 0.4f
@@ -77,6 +77,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define S_INVALID_ERROR "error_invalid"
 #define S_INVALID_WARNING_AR "warning_ar"
 #define S_INVALID_WARNING_SR "warning_sr"
+#define S_MODEL_ERROR "error_model"
 #define S_PROPS_VERIFY "verify"
 
 #define MT_ obs_module_text
@@ -89,7 +90,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define TEXT_SR_MODE MT_("SuperResolution.SRMode")
 #define TEXT_SR_MODE_WEAK MT_("SuperResolution.SRMode.Weak")
 #define TEXT_SR_MODE_STRONG MT_("SuperResolution.SRMode.Strong")
-#define TEXT_UPSCALE_MODE_DESC MT_("SuperResoltuion.SRMode.Desc")
+#define TEXT_UPSCALE_MODE_DESC MT_("SuperResolution.SRMode.Desc")
 #define TEXT_AR MT_("SuperResolution.AR")
 #define TEXT_AR_DESC MT_("SuperResolution.ARDesc")
 #define TEXT_AR_MODE MT_("SuperResolution.ARMode")
@@ -99,6 +100,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define TEXT_UP_STRENGTH MT_("SuperResolution.Strength")
 #define TEXT_SCALE MT_("SuperResolution.Scale")
 #define TEXT_SCALE_DESC MT_("SuperResolution.Scale.Desc")
+#define TEXT_SCALE_CUSTOM MT_("SuperResolution.Scale.Custom")
+#define TEXT_OUT_WIDTH MT_("SuperResolution.OutWidth")
+#define TEXT_OUT_HEIGHT MT_("SuperResolution.OutHeight")
 #define TEXT_SRSCALE_SIZE_133x MT_("SuperResolution.SRScale.133")
 #define TEXT_SRSCALE_SIZE_15x MT_("SuperResolution.SRScale.15")
 #define TEXT_SRSCALE_SIZE_2x MT_("SuperResolution.SRScale.2")
@@ -114,6 +118,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define TEXT_INVALID_ERROR MT_("SuperResolution.Invalid")
 #define TEXT_INVALID_WARNING_AR MT_("SuperResolution.InvalidAR")
 #define TEXT_INVALID_WARNING_SR MT_("SuperResolution.InvalidSR")
+#define TEXT_MODEL_ERROR MT_("SuperResolution.ModelError")
 #define TEXT_BUTTON_VERIFY MT_("SuperResolution.Verify")
 
 
@@ -123,23 +128,6 @@ static bool nvvfx_loaded = false;
 static bool nvvfx_supports_ar = false;
 static bool nvvfx_supports_sr = false;
 static bool nvvfx_supports_up = false;
-
-/* while the filter allows for non 16:9 aspect ratios, these 16:9 values are used to validate input source sizes
-* so even though a 4:3 source may be provided that has the same pixel count as a 16:9 source -
-* if the resolution is outside these bounds it will be deemed invalid for processing
-* see https://docs.nvidia.com/deeplearning/maxine/vfx-sdk-programming-guide/index.html#super-res-filter
-*/
-static const uint32_t nv_type_resolutions[S_SCALE_N][2][2] =
-{
-	{{160, 90}, {1920, 1080}}, // S_SCALE_NONE, index is S_SCALE_NONE but also doubles as Artifact Reduction minimum sr_scale index
-	{{160, 90}, {3840, 2160}}, // S_SCALE_133x
-	{{160, 90}, {3840, 2160}}, // S_SCALE_15x
-	{{160, 90}, {3840, 2160}}, // S_SCALE_2x
-	{{160, 90}, {1280, 720}},  // S_SCALE_3x
-	{{160, 90}, {960, 540}}    // S_SCALE_4x
-};
-
-
 
 struct nv_superresolution_data
 {
@@ -152,9 +140,9 @@ struct nv_superresolution_data
 	bool is_target_valid;
 	bool invalid_ar_size;
 	bool invalid_sr_size;
+	bool model_missing;
 	bool show_size_error;
 	bool got_new_frame;
-	signal_handler_t *handler;
 	bool reload_ar_fx;
 	bool reload_sr_fx;
 	uint32_t target_width;	// The current real width of our source target, may be 0
@@ -166,7 +154,6 @@ struct nv_superresolution_data
 	bool destroying;
 
 	/* RTX SDK vars */
-	unsigned int version;
 	NvVFX_Handle sr_handle;
 	NvVFX_Handle ar_handle;
 	CUstream stream;	// CUDA stream
@@ -174,6 +161,8 @@ struct nv_superresolution_data
 	int sr_mode;		// filter mode, should be one of S_MODE_SR
 	int type;			// filter type, should be one of S_TYPE_
 	int scale;			// sr_scale mode, should be one of S_SCALE_
+	uint32_t custom_out_width;	// output width when scale is S_SCALE_CUSTOM
+	uint32_t custom_out_height;	// output height when scale is S_SCALE_CUSTOM
 	float strength;		// effect strength, only effects upscaling filter?
 
 	/* OBS render buffers for NvVFX */
@@ -233,18 +222,34 @@ static void nv_sdk_path(TCHAR *buffer, size_t len)
 {
 	/* Currently hardcoded to find windows install directory, as that is the only supported OS supported by NvVFX */
 #ifdef _WIN32
-	TCHAR path[MAX_PATH];
+	TCHAR path[MAX_PATH] = {0};
+
+	if (len == 0)
+	{
+		return;
+	}
+
+	buffer[0] = 0;
 
 	// There can be multiple apps on the system,
 	// some might include the SDK in the app package and
 	// others might expect the SDK to be installed in Program Files
-	GetEnvironmentVariable(TEXT("NV_VIDEO_EFFECTS_PATH"), path, MAX_PATH);
+	const DWORD env_len = GetEnvironmentVariable(TEXT("NV_VIDEO_EFFECTS_PATH"), path, MAX_PATH);
+
+	if (env_len == 0 || env_len >= MAX_PATH)
+	{
+		path[0] = 0;
+	}
 
 	if (_tcscmp(path, TEXT("USE_APP_PATH")))
 	{
 		// App has not set environment variable to "USE_APP_PATH"
 		// So pick up the SDK dll and dependencies from Program Files
-		GetEnvironmentVariable(TEXT("ProgramFiles"), path, MAX_PATH);
+		if (GetEnvironmentVariable(TEXT("ProgramFiles"), path, MAX_PATH) == 0)
+		{
+			return;
+		}
+
 		_stprintf_s(buffer, len, TEXT("%s\\NVIDIA Corporation\\NVIDIA Video Effects\\"), path);
 	}
 #else
@@ -270,79 +275,6 @@ static void get_nvfx_sdk_path(char *buffer, size_t len)
 
 
 /*
-* Scales the input dimensions by the given sr_scale enum, giving the output
-* param sr_scale - sr_scale enum, should be one of S_SCALE_133x, S_SCALE_15x, S_SCALE_2x, S_SCALE_3x, S_SCALE_4x
-* param in_x - input width
-* param in_y - input height
-* param out_x - scaled width output
-* param out_y - scaled height output
-*/
-static inline void get_scale_factor(uint32_t s_scale, uint32_t in_x, uint32_t in_y, uint32_t *out_x, uint32_t *out_y)
-{
-	const float scale_133 = 4.0f / 3.0f;
-	float scale = 1.0f;
-
-	switch (s_scale)
-	{
-	case S_SCALE_133x:
-		scale = scale_133;
-		break;
-	case S_SCALE_15x:
-		scale = 1.5f;
-		break;
-	case S_SCALE_2x:
-		scale = 2.0f;
-		break;
-	case S_SCALE_3x:
-		scale = 3.0f;
-		break;
-	case S_SCALE_4x:
-		scale = 4.0f;
-		break;
-	}
-
-	*out_x = (uint32_t)(in_x * scale + 0.5f);
-	*out_y = (uint32_t)(in_y * scale + 0.5f);
-}
-
-
-
-
-static inline bool validate_scaling_aspect(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
-{
-	return (x1 * y2) == (y1 * x2);
-}
-
-
-
-/*
-* Scales the input dimensions by the given sr_scale enum, giving the output
-* param sr_scale - sr_scale enum, should be one of S_SCALE_133x, S_SCALE_15x, S_SCALE_2x, S_SCALE_3x, S_SCALE_4x
-* param in_x - input width
-* param in_y - input height
-* param out_x - scaled width output
-* param out_y - scaled height output
-* 
-* return - True if the input resolution is valid and falls within the bounds defined by nVidia,
-						and the output resolution is properly valid and falls within the bounds defined by nVidia
-						and if the aspect ratio of the input and output resolutions matches
-*/
-static inline bool validate_source_size(uint32_t scale, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
-{
-	if (scale < 0 || scale >= S_SCALE_N)
-		return false;
-
-	uint32_t min_width = nv_type_resolutions[scale][0][0];
-	uint32_t max_width = nv_type_resolutions[scale][1][0];
-	uint32_t min_height = nv_type_resolutions[scale][0][1];
-	uint32_t max_height = nv_type_resolutions[scale][1][1];
-
-	return (x1 >= min_width && x1 <= max_width && y1 >= min_height && y1 <= max_height);
-}
-
-
-
-/*
 * Properly destroys the supplied fx and images, and nulls them out.
 * 
 * param fx - the NvFX handle of the effect to destroy
@@ -353,21 +285,21 @@ static void nv_destroy_fx_filter(NvVFX_Handle *fx, NvCVImage **src, NvCVImage **
 {
 	if (src && *src)
 	{
-		debug("nv_destroy_fx_filter: destorying src %X", *src);
+		debug("nv_destroy_fx_filter: destorying src %p", (void *)*src);
 		NvCVImage_Destroy(*src);
 		*src = NULL;
 	}
 
 	if (dst && *dst)
 	{
-		debug("nv_destroy_fx_filter: destorying dst %X", *dst);
+		debug("nv_destroy_fx_filter: destorying dst %p", (void *)*dst);
 		NvCVImage_Destroy(*dst);
 		*dst = NULL;
 	}
 
 	if (fx && *fx)
 	{
-		debug("nv_destroy_fx_filter: destorying fx %X", *fx);
+		debug("nv_destroy_fx_filter: destorying fx %p", (void *)*fx);
 		NvVFX_DestroyEffect(*fx);
 		*fx = NULL;
 	}
@@ -466,23 +398,23 @@ static void nv_superres_filter_destroy(void *data)
 }
 
 /* Check the value of vfxErr, if it's anything other than NVCV_SUCCESS this macro will
-* log the error, set the processing_stopped flag on filter, and return false from whatever function it's in
+* log the error, set the processing_stopped flag on filter, and return false from whatever function it's in.
+* It deliberately does not free the filter: OBS still owns it and keeps calling render/tick.
 */
-#define nv_error(vfxErr, msg, filter, destroy_filter, ...) {	\
+#define nv_error(vfxErr, msg, filter, ...) {	\
 	if (NVCV_SUCCESS != vfxErr)\
 	{\
 		filter = (struct nv_superresolution_data*)filter;			\
 		const char *errString = NvCV_GetErrorStringFromCode(vfxErr);\
 		obs_log(LOG_ERROR, msg, ##__VA_ARGS__);						\
 		obs_log(LOG_ERROR, "NvVFX Error %i: %s", vfxErr, errString);\
-		if (destroy_filter) {nv_superres_filter_destroy(filter);}	\
-		else {os_atomic_set_bool(&filter->processing_stopped, true);}\
+		os_atomic_set_bool(&filter->processing_stopped, true);\
 		return false;\
 	}\
 }
 
 /* no return variation of the above macro */
-#define nv_error_nr(vfxErr, msg, filter, destroy_filter, ...)\
+#define nv_error_nr(vfxErr, msg, filter, ...)\
 {															\
 	if (NVCV_SUCCESS != vfxErr) {                           \
 		filter = (struct nv_superresolution_data *)filter;	\
@@ -491,12 +423,7 @@ static void nv_superres_filter_destroy(void *data)
 		obs_log(LOG_ERROR, msg, ##__VA_ARGS__);             \
 		obs_log(LOG_ERROR, "NvVFX Error %i: %s", vfxErr,    \
 			errString);										\
-		if (destroy_filter) {                               \
-			nv_superres_filter_destroy(filter);				\
-		} else {                                            \
-			os_atomic_set_bool(								\
-				&filter->processing_stopped, true);			\
-		}                                                   \
+		os_atomic_set_bool(&filter->processing_stopped, true);\
 	}                                                       \
 }
 
@@ -515,10 +442,11 @@ static bool create_nvfx(struct nv_superresolution_data *filter, NvVFX_Handle *ha
 	if (*handle)
 	{
 		NvVFX_DestroyEffect(*handle);
+		*handle = NULL;
 	}
 
 	NvCV_Status vfxErr = NvVFX_CreateEffect(fx, handle);
-	nv_error(vfxErr, "Error creating nVidia RTX Upscaling FX", filter, true);
+	nv_error(vfxErr, "Error creating nVidia RTX Upscaling FX", filter);
 
 	bool set_model_dir =
 		(strncmp(fx, NVVFX_FX_ARTIFACT_REDUCTION, sizeof(NVVFX_FX_ARTIFACT_REDUCTION) / sizeof(char)) ==0) ||
@@ -530,11 +458,11 @@ static bool create_nvfx(struct nv_superresolution_data *filter, NvVFX_Handle *ha
 		get_nvfx_sdk_path(model_dir, MAX_PATH);
 
 		vfxErr = NvVFX_SetString(*handle, NVVFX_MODEL_DIRECTORY, model_dir);
-		nv_error(vfxErr, "Error seting Super Resolution model directory: [%s]", filter, true, model_dir);
+		nv_error(vfxErr, "Error seting Super Resolution model directory: [%s]", filter, model_dir);
 	}
 
 	vfxErr = NvVFX_SetCudaStream(*handle, NVVFX_CUDA_STREAM, filter->stream);
-	nv_error(vfxErr, "Error seting Super Resolution CUDA stream", filter, true);
+	nv_error(vfxErr, "Error seting Super Resolution CUDA stream", filter);
 
 	return true;
 }
@@ -550,13 +478,13 @@ static bool load_ar_fx(struct nv_superresolution_data *filter)
 	debug("load_ar_fx: entering");
 
 	NvCV_Status vfxErr = NvVFX_SetU32(filter->ar_handle, NVVFX_MODE, filter->ar_mode);
-	nv_error_nr(vfxErr, "Failed to set AR mode", filter, false);
+	nv_error_nr(vfxErr, "Failed to set AR mode", filter);
 
 	vfxErr = NvVFX_SetImage(filter->ar_handle, NVVFX_INPUT_IMAGE, filter->gpu_ar_src_img);
-	nv_error(vfxErr, "Failed to set input image for Artifact Reduction filter", filter, false);
+	nv_error(vfxErr, "Failed to set input image for Artifact Reduction filter", filter);
 
 	vfxErr = NvVFX_SetImage(filter->ar_handle, NVVFX_OUTPUT_IMAGE, filter->gpu_ar_dst_img);
-	nv_error(vfxErr, "Failed to set output image for Artifact Reduction filter", filter, false);
+	nv_error(vfxErr, "Failed to set output image for Artifact Reduction filter", filter);
 
 	vfxErr = NvVFX_Load(filter->ar_handle);
 
@@ -591,29 +519,44 @@ static bool load_sr_fx(struct nv_superresolution_data *filter)
 	if (filter->type == S_TYPE_UP)
 	{
 		vfxErr = NvVFX_SetF32(filter->sr_handle, NVVFX_STRENGTH, filter->strength);
-		nv_error_nr(vfxErr, "Failed to set upscaling sharpening strength", filter, false);
+		nv_error_nr(vfxErr, "Failed to set upscaling sharpening strength", filter);
 	}
 	else if (filter->type == S_TYPE_SR)
 	{
 		vfxErr = NvVFX_SetU32(filter->sr_handle, NVVFX_MODE, filter->sr_mode);
-		nv_error_nr(vfxErr, "Failed to set SR mode", filter, false);
+		nv_error_nr(vfxErr, "Failed to set SR mode", filter);
 	}
 
 	vfxErr = NvVFX_SetImage(filter->sr_handle, NVVFX_INPUT_IMAGE, filter->gpu_sr_src_img);
-	nv_error(vfxErr, "Error setting SuperRes input image", filter, false);
+	nv_error(vfxErr, "Error setting SuperRes input image", filter);
 
 	vfxErr = NvVFX_SetImage(filter->sr_handle, NVVFX_OUTPUT_IMAGE, filter->gpu_sr_dst_img);
-	nv_error(vfxErr, "Error setting SuperRes output image", filter, false);
+	nv_error(vfxErr, "Error setting SuperRes output image", filter);
 
 	vfxErr = NvVFX_Load(filter->sr_handle);
 
 	bool success = NVCV_SUCCESS == vfxErr;
 
+	filter->model_missing = false;
+
 	if (!success)
 	{
-		if (NVCV_ERR_RESOLUTION != vfxErr)
+		const char *errString = NvCV_GetErrorStringFromCode(vfxErr);
+
+		if (filter->type == S_TYPE_SR && NVCV_ERR_FILE == vfxErr)
 		{
-			const char *errString = NvCV_GetErrorStringFromCode(vfxErr);
+			char model_dir[MAX_PATH] = {0};
+			get_nvfx_sdk_path(model_dir, MAX_PATH);
+
+			filter->model_missing = true;
+			os_atomic_set_bool(&filter->processing_stopped, true);
+			error("No NVIDIA Super Resolution model found for the selected scale "
+			      "(NvVFX error %i: %s). Model directory: [%s]. "
+			      "Install the Video Effects SDK package for your GPU architecture.",
+			      vfxErr, errString, model_dir);
+		}
+		else if (NVCV_ERR_RESOLUTION != vfxErr)
+		{
 			error("Failed to load NvVFX SR effect %i: %s", vfxErr, errString);
 			os_atomic_set_bool(&filter->processing_stopped, true);
 		}
@@ -643,7 +586,7 @@ static bool create_cuda(struct nv_superresolution_data *filter)
 	}
 
 	NvCV_Status vfxErr = NvVFX_CudaStreamCreate(&filter->stream);
-	nv_error(vfxErr, "Failed to create NvVFX CUDA Stream: %i", filter, true);
+	nv_error(vfxErr, "Failed to create NvVFX CUDA Stream: %i", filter);
 
 	debug("create_cuda: exiting");
 	return true;
@@ -686,10 +629,20 @@ static void nv_superres_filter_update(void *data, obs_data_t *settings)
 {
 	struct nv_superresolution_data *filter =(struct nv_superresolution_data *)data;
 
+	const int old_type = filter->type;
+	const int old_scale = filter->scale;
+	const int old_sr_mode = filter->sr_mode;
+	const bool old_apply_ar = filter->apply_ar;
+	const int old_ar_mode = filter->ar_mode;
+	const uint32_t old_custom_out_width = filter->custom_out_width;
+	const uint32_t old_custom_out_height = filter->custom_out_height;
+
 	int type = (int)obs_data_get_int(settings, S_TYPE);
 	int sr_mode = (int)obs_data_get_int(settings, S_MODE_SR);
 	bool apply_ar = obs_data_get_bool(settings, S_ENABLE_AR);
 	filter->scale = (int)obs_data_get_int(settings, S_SR_SCALE);
+	filter->custom_out_width = (uint32_t)obs_data_get_int(settings, S_OUT_WIDTH);
+	filter->custom_out_height = (uint32_t)obs_data_get_int(settings, S_OUT_HEIGHT);
 
 	if (filter->type != type)
 	{
@@ -749,6 +702,25 @@ static void nv_superres_filter_update(void *data, obs_data_t *settings)
 			debug("Update: Upscaling strength changed");
 		}
 	}
+
+	const bool settings_changed =
+		old_type != filter->type || old_scale != filter->scale ||
+		old_sr_mode != filter->sr_mode || old_apply_ar != filter->apply_ar ||
+		old_ar_mode != filter->ar_mode ||
+		old_custom_out_width != filter->custom_out_width ||
+		old_custom_out_height != filter->custom_out_height;
+
+	if (settings_changed && filter->processing_stopped)
+	{
+		debug("Update: clearing stopped state and reloading FX");
+		os_atomic_set_bool(&filter->processing_stopped, false);
+		filter->model_missing = false;
+		filter->destroy_ar = true;
+		filter->destroy_sr = true;
+		filter->reload_ar_fx = true;
+		filter->reload_sr_fx = true;
+		filter->are_images_allocated = false;
+	}
 }
 
 
@@ -770,16 +742,17 @@ static bool alloc_image_from_texture(struct nv_superresolution_data *filter, img
 	if (*(params->buffer) != NULL)
 	{
 		NvCVImage_Destroy(*(params->buffer));
+		*(params->buffer) = NULL;
 	}
 
 	vfxErr = NvCVImage_Create(params->width, params->height,
 					params->pixel_fmt, params->comp_type,
 					params->layout, NVCV_GPU,
 					params->alignment, params->buffer);
-	nv_error(vfxErr, "Error creating source NvCVImage", filter, false);
+	nv_error(vfxErr, "Error creating source NvCVImage", filter);
 
 	vfxErr = NvCVImage_InitFromD3D11Texture(*(params->buffer), d11texture);
-	nv_error(vfxErr, "Error allocating NvCVImage from ID3D11Texture", filter, false);
+	nv_error(vfxErr, "Error allocating NvCVImage from ID3D11Texture", filter);
 
 	debug("alloc_image_from_texture: exiting");
 	return true;
@@ -812,7 +785,7 @@ static bool alloc_image_from_texrender(struct nv_superresolution_data *filter, i
 */
 static bool alloc_image(struct nv_superresolution_data* filter, img_create_params_t *params)
 {
-	debug("alloc_image: entered for buffer %X", *(params->buffer));
+	debug("alloc_image: entered for buffer %p", (void *)*(params->buffer));
 
 	uint32_t create_width = params->width2 > 0 ? params->width2 : params->width;
 	uint32_t create_height = params->height2 > 0 ? params->height2 : params->height;
@@ -821,39 +794,39 @@ static bool alloc_image(struct nv_superresolution_data* filter, img_create_param
 	// If our NVFX Image exists, resize and reformat it
 	if (*(params->buffer) != NULL)
 	{
-		debug("alloc_image: realloc buffer %X", *(params->buffer));
+		debug("alloc_image: realloc buffer %p", (void *)*(params->buffer));
 
 		vfx_err = NvCVImage_Realloc(
 			     *(params->buffer), create_width, create_height,
 			     params->pixel_fmt, params->comp_type,
 			     params->layout, NVCV_GPU, params->alignment);
 
-		nv_error(vfx_err, "Failed to re-allocate image buffer", filter, false);
+		nv_error(vfx_err, "Failed to re-allocate image buffer", filter);
 	}
 	else
 	{
-		debug("alloc_image: creating new NvCVImage buffer for %X", *(params->buffer));
+		debug("alloc_image: creating new NvCVImage buffer for %p", (void *)*(params->buffer));
 
 		vfx_err = NvCVImage_Create(
 			     create_width, create_height, params->pixel_fmt,
 			     params->comp_type, params->layout, NVCV_GPU,
 			     params->alignment, params->buffer);
 
-		nv_error(vfx_err, "Failed to create image buffer", filter, false);
+		nv_error(vfx_err, "Failed to create image buffer", filter);
 
-		debug("alloc_image: alloc buffer %X", *(params->buffer));
+		debug("alloc_image: alloc buffer %p", (void *)*(params->buffer));
 		vfx_err = NvCVImage_Alloc(
 			     *(params->buffer), create_width, create_height,
 			     params->pixel_fmt, params->comp_type,
 			     params->layout, NVCV_GPU, params->alignment);
 
-		nv_error(vfx_err, "Failed to allocate image buffer", filter, false);
+		nv_error(vfx_err, "Failed to allocate image buffer", filter);
 
 		// We create our image at the given secondary size, and then resize it down to the original size we want
 		// This is the recommended method from the nVidia video effects SDK for allocating staging buffers
 		if (create_height != params->height || create_width != params->width)
 		{
-			debug("alloc_image: two-sized re-alloc buffer %X", *(params->buffer));
+			debug("alloc_image: two-sized re-alloc buffer %p", (void *)*(params->buffer));
 
 			vfx_err = NvCVImage_Realloc(
 				     *(params->buffer), params->width,
@@ -862,11 +835,11 @@ static bool alloc_image(struct nv_superresolution_data* filter, img_create_param
 				     params->layout, NVCV_GPU,
 				     params->alignment);
 
-			nv_error(vfx_err, "Failed to resize image buffer", filter, false);
+			nv_error(vfx_err, "Failed to resize image buffer", filter);
 		}
 	}
 
-	debug("alloc_image: exiting for buffer %X", *(params->buffer));
+	debug("alloc_image: exiting for buffer %p", (void *)*(params->buffer));
 
 	return true;
 }
@@ -1138,6 +1111,7 @@ static bool alloc_destination_image(struct nv_superresolution_data* filter)
 	if (filter->scaled_texture)
 	{
 		gs_texture_destroy(filter->scaled_texture);
+		filter->scaled_texture = NULL;
 	}
 
 	filter->scaled_texture = gs_texture_create(filter->out_width, filter->out_height, GS_RGBA_UNORM, 1, NULL, 0);
@@ -1198,7 +1172,7 @@ static bool init_images(struct nv_superresolution_data* filter)
 /*
 * Called when the source, or this filter itself needs to be reinitialized for some reason.
 */
-static void nv_superres_filter_reset(void *data, calldata_t *calldata)
+static void nv_superres_filter_reset(void *data)
 {
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
 
@@ -1226,7 +1200,7 @@ static void nv_superres_filter_reset(void *data, calldata_t *calldata)
 
 	os_atomic_set_bool(&filter->processing_stopped, false);
 
-	debug("nv_superres_filter_reset: Entering");
+	debug("nv_superres_filter_reset: exiting");
 }
 
 
@@ -1266,13 +1240,13 @@ static bool process_texture_superres(struct nv_superresolution_data *filter)
 
 	/* Have to map the D3D buffers before your manipulate them, and unmap before D3D is allowed to take over again */
 	NvCV_Status vfxErr = NvCVImage_MapResource(filter->src_img, filter->stream);
-	nv_error(vfxErr, "Error mapping resource for source texture", filter, false);
+	nv_error(vfxErr, "Error mapping resource for source texture", filter);
 
 	vfxErr = NvCVImage_Transfer(filter->src_img, destination, filter->ar_handle ? 1.0f/255.0f : 1.0f, filter->stream, filter->gpu_staging_img);
-	nv_error(vfxErr, "Error converting src img for first filter pass", filter, false);
+	nv_error(vfxErr, "Error converting src img for first filter pass", filter);
 
 	vfxErr = NvCVImage_UnmapResource(filter->src_img, filter->stream);
-	nv_error(vfxErr, "Error unmapping resource for src texture", filter, false);
+	nv_error(vfxErr, "Error unmapping resource for src texture", filter);
 
 	/* 2. process artifact reduction fx pass, and transfer to upscaling pass, or to final dst_tmp_img */
 	if (filter->ar_handle)
@@ -1281,16 +1255,16 @@ static bool process_texture_superres(struct nv_superresolution_data *filter)
 
 		if (vfxErr == NVCV_ERR_CUDA)
 		{
-			nv_superres_filter_reset(filter, NULL);
+			nv_superres_filter_reset(filter);
 			return false;
 		}
 
-		nv_error(vfxErr, "Error running the AR FX", filter, false);
+		nv_error(vfxErr, "Error running the AR FX", filter);
 
 		destination = (filter->type == S_TYPE_NONE) ? filter->gpu_dst_tmp_img : filter->gpu_sr_src_img;
 
 		vfxErr = NvCVImage_Transfer(filter->gpu_ar_dst_img, destination, 255.0f, filter->stream, filter->gpu_staging_img);
-		nv_error(vfxErr, "Error converting src to BGR img for SR pass", filter, false);
+		nv_error(vfxErr, "Error converting src to BGR img for SR pass", filter);
 	}
 
 	/* 3. Run the image through the upscaling pass */
@@ -1300,18 +1274,18 @@ static bool process_texture_superres(struct nv_superresolution_data *filter)
 
 		if (vfxErr == NVCV_ERR_CUDA)
 		{
-			nv_superres_filter_reset(filter, NULL);
+			nv_superres_filter_reset(filter);
 			return false;
 		}
 
-		nv_error(vfxErr, "Error running the NvVFX Super Resolution stage.", filter, false);
+		nv_error(vfxErr, "Error running the NvVFX Super Resolution stage.", filter);
 
 		if (!filter->gpu_dst_tmp_img)
 		{
 			/* Have to map the D3D buffers before your manipulate them, and unmap before D3D is allowed to take over again */
 			destination = filter->dst_img;
 			vfxErr = NvCVImage_MapResource(filter->dst_img, filter->stream);
-			nv_error(vfxErr, "Error mapping resource for dst texture", filter, false);
+			nv_error(vfxErr, "Error mapping resource for dst texture", filter);
 		}
 		else
 		{
@@ -1322,12 +1296,12 @@ static bool process_texture_superres(struct nv_superresolution_data *filter)
 		// This temporary buffer should not be required, but it is
 		// see https://forums.developer.nvidia.com/t/no-transfer-conversion-from-planar-ncv-bgr-nvcv-f32-to-dx11-textures/183964/2
 		vfxErr = NvCVImage_Transfer(filter->gpu_sr_dst_img, destination, filter->ar_handle && filter->type == S_TYPE_SR ? 255.0f : 1.0f, filter->stream, filter->gpu_staging_img);
-		nv_error(vfxErr, "Error transfering super resolution upscaled texture to destination buffer", filter, false);
+		nv_error(vfxErr, "Error transfering super resolution upscaled texture to destination buffer", filter);
 
 		if (!filter->gpu_dst_tmp_img)
 		{
 			vfxErr = NvCVImage_UnmapResource(filter->dst_img, filter->stream);
-			nv_error(vfxErr, "Error unmapping resource for dst texture", filter, false);
+			nv_error(vfxErr, "Error unmapping resource for dst texture", filter);
 		}
 	}
 
@@ -1339,13 +1313,13 @@ static bool process_texture_superres(struct nv_superresolution_data *filter)
 	{
 		/* Have to map the D3D buffers before your manipulate them, and unmap before D3D is allowed to take over again */
 		vfxErr = NvCVImage_MapResource(filter->dst_img, filter->stream);
-		nv_error(vfxErr, "Error mapping resource for dst texture", filter, false);
+		nv_error(vfxErr, "Error mapping resource for dst texture", filter);
 
 		vfxErr = NvCVImage_Transfer(filter->gpu_dst_tmp_img, filter->dst_img, 1.0f, filter->stream, filter->gpu_staging_img);
-		nv_error(vfxErr, "Error transferring temporary image buffer to final dest buffer", filter, false);
+		nv_error(vfxErr, "Error transferring temporary image buffer to final dest buffer", filter);
 
 		vfxErr = NvCVImage_UnmapResource(filter->dst_img, filter->stream);
-		nv_error(vfxErr, "Error unmapping resource for dst texture", filter, false);
+		nv_error(vfxErr, "Error unmapping resource for dst texture", filter);
 	}
 
 	return true;
@@ -1432,12 +1406,32 @@ static void* nv_superres_filter_create(obs_data_t* settings, obs_source_t* conte
 	if (!create_cuda(filter))
 	{
 		error("Failed to initialize filter, couldn't create FX");
+		nv_superres_filter_destroy(filter);
 		return NULL;
 	}
 
 	debug("nv_superres_filter_create: exiting");
 
 	return filter;
+}
+
+
+
+static bool nv_scale_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+
+	const int type = (int)obs_data_get_int(settings, S_TYPE);
+	const int sr_scale = (int)obs_data_get_int(settings, S_SR_SCALE);
+	const int up_scale = (int)obs_data_get_int(settings, S_UP_SCALE);
+
+	const bool custom = (type == S_TYPE_SR && sr_scale == S_SCALE_CUSTOM) ||
+			    (type == S_TYPE_UP && up_scale == S_SCALE_CUSTOM);
+
+	obs_property_set_visible(obs_properties_get(ppts, S_OUT_WIDTH), custom);
+	obs_property_set_visible(obs_properties_get(ppts, S_OUT_HEIGHT), custom);
+
+	return true;
 }
 
 
@@ -1456,6 +1450,8 @@ static bool nv_filter_type_modified(obs_properties_t *ppts, obs_property_t *p, o
 	obs_property_set_visible(p_str, type == S_TYPE_UP);
 	obs_property_set_visible(p_mode, type == S_TYPE_SR);
 
+	nv_scale_modified(ppts, p, settings);
+
 	return true;
 }
 
@@ -1473,15 +1469,22 @@ static bool ar_pass_toggled(obs_properties_t *ppts, obs_property_t *p,obs_data_t
 
 void update_validation_messages(obs_properties_t* ppts, struct nv_superresolution_data* filter)
 {
-		bool activateSRWarning = filter->type != S_TYPE_NONE && filter->invalid_sr_size;
-		bool activateARWarning =  filter->apply_ar && filter->invalid_ar_size;
-		bool fatal = filter->processing_stopped;
+		if (!filter)
+		{
+			return;
+		}
 
-		obs_property_set_visible(obs_properties_get(ppts, S_VALID_TARGET), !fatal && !activateSRWarning && !activateARWarning);
+		const bool model_missing = filter->model_missing;
+		const bool activateSRWarning = !model_missing && filter->type != S_TYPE_NONE && filter->invalid_sr_size;
+		const bool activateARWarning = !model_missing && filter->apply_ar && filter->invalid_ar_size;
+		const bool fatal = filter->processing_stopped && !model_missing;
+
+		obs_property_set_visible(obs_properties_get(ppts, S_VALID_TARGET), !fatal && !model_missing && !activateSRWarning && !activateARWarning);
 		obs_property_set_visible(obs_properties_get(ppts, S_FATAL_ERROR), fatal);
-		obs_property_set_visible(obs_properties_get(ppts, S_INVALID_ERROR), !fatal && (activateSRWarning || activateARWarning));
-		obs_property_set_visible(obs_properties_get(ppts, S_INVALID_WARNING_SR), !fatal && activateSRWarning);
-		obs_property_set_visible(obs_properties_get(ppts, S_INVALID_WARNING_AR), !fatal && activateARWarning);
+		obs_property_set_visible(obs_properties_get(ppts, S_MODEL_ERROR), model_missing);
+		obs_property_set_visible(obs_properties_get(ppts, S_INVALID_ERROR), !fatal && !model_missing && (activateSRWarning || activateARWarning));
+		obs_property_set_visible(obs_properties_get(ppts, S_INVALID_WARNING_SR), !fatal && !model_missing && activateSRWarning);
+		obs_property_set_visible(obs_properties_get(ppts, S_INVALID_WARNING_AR), !fatal && !model_missing && activateARWarning);
 }
 
 
@@ -1524,20 +1527,32 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_t *sr_scale = obs_properties_add_list(properties, S_SR_SCALE, TEXT_SCALE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_set_long_description(sr_scale, TEXT_SCALE_DESC);
 
-	// NOTE: This generally gives inaccurate results that will need to be manually fixed if possible when we validate the source input size of things
-	//obs_property_list_add_int(sr_scale, TEXT_SRSCALE_SIZE_133x, S_SCALE_133x);
+	// NOTE: 1.333x is exact for sizes like 1920x1080 -> 2560x1440.
+	// Inputs whose rounded output no longer matches the input aspect ratio are rejected by the size check.
+	obs_property_list_add_int(sr_scale, TEXT_SRSCALE_SIZE_133x, S_SCALE_133x);
 	obs_property_list_add_int(sr_scale, TEXT_SRSCALE_SIZE_15x, S_SCALE_15x);
 	obs_property_list_add_int(sr_scale, TEXT_SRSCALE_SIZE_2x, S_SCALE_2x);
 	obs_property_list_add_int(sr_scale, TEXT_SRSCALE_SIZE_3x, S_SCALE_3x);
 	obs_property_list_add_int(sr_scale, TEXT_SRSCALE_SIZE_4x, S_SCALE_4x);
+	obs_property_list_add_int(sr_scale, TEXT_SCALE_CUSTOM, S_SCALE_CUSTOM);
+	obs_property_set_modified_callback(sr_scale, nv_scale_modified);
 
 	obs_property_t *up_scale = obs_properties_add_list(properties, S_UP_SCALE, TEXT_SCALE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	// NOTE: This generally gives inaccurate results that will need to be manually fixed if possible when we validate the source input size of things
-	//obs_property_list_add_int(up_scale, TEXT_UPSCALE_SIZE_133x, S_SCALE_133x);
+	// NOTE: 1.333x is exact for sizes like 1920x1080 -> 2560x1440.
+	// Inputs whose rounded output no longer matches the input aspect ratio are rejected by the size check.
+	obs_property_list_add_int(up_scale, TEXT_UPSCALE_SIZE_133x, S_SCALE_133x);
 	obs_property_list_add_int(up_scale, TEXT_UPSCALE_SIZE_15x, S_SCALE_15x);
 	obs_property_list_add_int(up_scale, TEXT_UPSCALE_SIZE_2x, S_SCALE_2x);
 	obs_property_list_add_int(up_scale, TEXT_UPSCALE_SIZE_3x, S_SCALE_3x);
 	obs_property_list_add_int(up_scale, TEXT_UPSCALE_SIZE_4x, S_SCALE_4x);
+	obs_property_list_add_int(up_scale, TEXT_SCALE_CUSTOM, S_SCALE_CUSTOM);
+	obs_property_set_modified_callback(up_scale, nv_scale_modified);
+
+	obs_property_t *out_width = obs_properties_add_int(properties, S_OUT_WIDTH, TEXT_OUT_WIDTH, 160, S_MAX_DIMENSION, 1);
+	obs_property_t *out_height = obs_properties_add_int(properties, S_OUT_HEIGHT, TEXT_OUT_HEIGHT, 90, S_MAX_DIMENSION, 1);
+	const bool custom_size = (filter->type == S_TYPE_SR || filter->type == S_TYPE_UP) && filter->scale == S_SCALE_CUSTOM;
+	obs_property_set_visible(out_width, custom_size);
+	obs_property_set_visible(out_height, custom_size);
 
 	if (nvvfx_supports_sr)
 	{
@@ -1580,6 +1595,9 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_t *prop_invalid_warning_ar = obs_properties_add_text(properties, S_INVALID_WARNING_AR, TEXT_INVALID_WARNING_AR, OBS_TEXT_INFO);
 	obs_property_text_set_info_type(prop_invalid_warning_ar, OBS_TEXT_INFO_WARNING);
 
+	obs_property_t *prop_model_error = obs_properties_add_text(properties, S_MODEL_ERROR, TEXT_MODEL_ERROR, OBS_TEXT_INFO);
+	obs_property_text_set_info_type(prop_model_error, OBS_TEXT_INFO_ERROR);
+
 	update_validation_messages(properties, filter);
 
 	return properties;
@@ -1590,6 +1608,8 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 static void nv_superres_filter_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, S_TYPE, S_TYPE_DEFAULT);
+	obs_data_set_default_int(settings, S_OUT_WIDTH, S_OUT_WIDTH_DEFAULT);
+	obs_data_set_default_int(settings, S_OUT_HEIGHT, S_OUT_HEIGHT_DEFAULT);
 	
 	if (nvvfx_supports_ar)
 	{
@@ -1663,14 +1683,14 @@ static void nv_superres_filter_tick(void *data, float t)
 		return;
 	}
 
-	uint32_t cx_out;
-	uint32_t cy_out;
+	uint32_t cx_out = cx;
+	uint32_t cy_out = cy;
 
 	if (filter->apply_ar)
 	{
 		get_scale_factor(S_SCALE_AR, cx, cy, &cx_out, &cy_out);
 		filter->is_target_valid = validate_scaling_aspect(cx, cy, cx_out, cy_out);
-		filter->is_target_valid = filter->is_target_valid && validate_source_size(S_SCALE_AR, cx, cy, cx_out, cy_out);
+		filter->is_target_valid = filter->is_target_valid && validate_source_size(S_SCALE_AR, cx, cy);
 		filter->invalid_ar_size = !filter->is_target_valid;
 	}
 
@@ -1678,11 +1698,23 @@ static void nv_superres_filter_tick(void *data, float t)
 	{
 		if (filter->type != S_TYPE_NONE)
 		{
-			get_scale_factor(filter->scale, cx, cy, &cx_out, &cy_out);
-			filter->is_target_valid = validate_scaling_aspect(cx, cy, cx_out, cy_out);
-			if (filter->is_target_valid && filter->type != S_TYPE_UP)
+			if (filter->scale == S_SCALE_CUSTOM)
 			{
-				filter->is_target_valid = validate_source_size(filter->scale, cx, cy, cx_out, cy_out);
+				cx_out = filter->custom_out_width;
+				cy_out = filter->custom_out_height;
+
+				int matched_scale = S_SCALE_NONE;
+				filter->is_target_valid = validate_custom_size(cx, cy, cx_out, cy_out,
+									      filter->type == S_TYPE_SR, &matched_scale);
+			}
+			else
+			{
+				get_scale_factor(filter->scale, cx, cy, &cx_out, &cy_out);
+				filter->is_target_valid = validate_scaling_aspect(cx, cy, cx_out, cy_out);
+				if (filter->is_target_valid && filter->type != S_TYPE_UP)
+				{
+					filter->is_target_valid = validate_source_size(filter->scale, cx, cy);
+				}
 			}
 			filter->invalid_sr_size = !filter->is_target_valid;
 		}
@@ -1837,6 +1869,8 @@ static void render_source_to_render_tex(struct nv_superresolution_data *filter, 
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
+	bool unorm_rendered = false;
+
 	if (gs_texrender_begin_with_color_space(render, filter->width, filter->height, source_space))
 	{
 		struct vec4 clear_color;
@@ -1889,6 +1923,7 @@ static void render_source_to_render_tex(struct nv_superresolution_data *filter, 
 			}
 
 			gs_texrender_end(render_unorm);
+			unorm_rendered = true;
 
 			gs_enable_blending(true);
 			gs_enable_framebuffer_srgb(previous);
@@ -1897,7 +1932,7 @@ static void render_source_to_render_tex(struct nv_superresolution_data *filter, 
 
 	gs_blend_state_pop();
 
-	if (!filter->done_initial_render)
+	if (!filter->done_initial_render && unorm_rendered)
 	{
 		debug("render_source_to_render_tex: doing initial texture render");
 
@@ -1946,13 +1981,6 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 		draw_superresolution(filter);
 		return;
 	}
-
-	/* Ensure we've got our signal handlers setup if our source is valid */
-	//if (parent && !filter->handler)
-	//{
-	//	filter->handler = obs_source_get_signal_handler(parent);
-	//	signal_handler_connect(filter->handler, "update", nv_superres_filter_reset, filter);
-	//}
 
 	if (filter->destroy_ar)
 	{

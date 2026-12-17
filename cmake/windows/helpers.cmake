@@ -26,18 +26,28 @@ function(set_target_properties_plugin target)
 
   set_target_properties(${target} PROPERTIES VERSION 0 SOVERSION ${PLUGIN_VERSION})
 
+  # OBS 33+ loads third-party plugins from ProgramData using this layout:
+  #   <ProgramData>/obs-studio/plugins/<plugin>/<plugin>.dll
+  #   <ProgramData>/obs-studio/plugins/<plugin>/data/
   install(
     TARGETS ${target}
-    RUNTIME DESTINATION bin/64bit
-    LIBRARY DESTINATION obs-plugins/64bit)
+    RUNTIME DESTINATION plugins/${target}
+    LIBRARY DESTINATION plugins/${target})
+
+  # OBS 32 (and OBS 30.2 in some configurations) looks for the module in
+  # <plugin>/bin/64bit instead. Ship a copy there as well; OBS 33+ prefers the
+  # copy above and skips this one as a duplicate.
+  install(FILES "$<TARGET_FILE:${target}>" DESTINATION plugins/${target}/bin/64bit)
 
   install(
     FILES "$<TARGET_PDB_FILE:${target}>"
     CONFIGURATIONS RelWithDebInfo Debug Release
-    DESTINATION obs-plugins/64bit
+    DESTINATION plugins/${target}
     OPTIONAL)
 
   if(OBS_BUILD_DIR)
+    # The development copy into an OBS build tree keeps the legacy layout,
+    # which OBS still loads (OBS 33+ flags it as Legacy).
     add_custom_command(
       TARGET ${target}
       POST_BUILD
@@ -93,7 +103,7 @@ function(target_install_resources target)
 
     install(
       DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/"
-      DESTINATION data/obs-plugins/${target}
+      DESTINATION plugins/${target}/data
       USE_SOURCE_PERMISSIONS)
 
     if(OBS_BUILD_DIR)
@@ -115,7 +125,7 @@ function(target_add_resource target resource)
 
   install(
     FILES "${resource}"
-    DESTINATION data/obs-plugins/${target}
+    DESTINATION plugins/${target}/data
     COMPONENT Runtime)
 
   if(OBS_BUILD_DIR)
